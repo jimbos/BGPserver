@@ -220,6 +220,16 @@ func Add(s *server.BgpServer, result *updateBGPStruct.Result) {
 	//}
 	var attrs []*apb.Any
 	attrs = []*apb.Any{a1, a2, a3}
+	// 按 config.ini 的 [community ...] 规则给路由打 community。
+	// Origin ASN = AS_PATH 最后一个 ASN。
+	if len(result.ASPath) > 0 {
+		origin := result.ASPath[len(result.ASPath)-1]
+		if cs := matchCommunities(origin, result.ASInfo); len(cs) > 0 {
+			if a4, err := apb.New(&api.CommunitiesAttribute{Communities: cs}); err == nil {
+				attrs = append(attrs, a4)
+			}
+		}
+	}
 
 	_, err := s.AddPath(context.Background(), &api.AddPathRequest{
 		Path: &api.Path{
@@ -375,6 +385,17 @@ type BGPConfig struct {
 	NextHop      string
 	UpdateSource string
 	Peers        []PeerConfig
+	Communities  []CommunityRule
+}
+
+// CommunityRule 是 config.ini 中一个 [community "名称"] 段的配置：
+// 按 origin ASN 或 AS 名关键词匹配运营商，给命中的路由打上对应 community。
+type CommunityRule struct {
+	Name      string
+	ASNs      map[uint32]bool
+	Orgs      []string // 不区分大小写的子串，匹配 map.json.gz 里 AS 名的前半段
+	Community []uint32
+	Default   bool // 兜底规则：其它规则都没命中时使用
 }
 
 var bgpConfig BGPConfig
@@ -383,6 +404,101 @@ var bgpConfig BGPConfig
 // 支持 [peer] 以及 [peer "peer1"]、[peer "peer2"] 这种带名字的写法。
 func isPeerSection(name string) bool {
 	return name == "peer" || strings.HasPrefix(name, `peer "`)
+}
+
+// isCommunitySection 判断 section 是否是 [community "名称"] 形式的 community 规则。
+func isCommunitySection(name string) bool {
+	return name == "community" || strings.HasPrefix(name, `community "`)
+}
+
+// ParseCommunity 把 "ASN:VALUE" 形式的标准 community 转成 uint32。
+func ParseCommunity(s string) (uint32, error) {
+	parts := strings.SplitN(strings.TrimSpace(s), ":", 2)
+	if len(parts) != 2 {
+		return 0, fmt.Errorf("invalid community %q (want ASN:VALUE)", s)
+	}
+	hi, err := strconv.ParseUint(strings.TrimSpace(parts[0]), 10, 16)
+	if err != nil {
+		return 0, fmt.Errorf("invalid community %q: %v", s, err)
+	}
+	lo, err := strconv.ParseUint(strings.TrimSpace(parts[1]), 10, 16)
+	if err != nil {
+		return 0, fmt.Errorf("invalid community %q: %v", s, err)
+	}
+	return uint32(hi)<<16 | uint32(lo), nil
+}
+
+// matchCommunities 返回 origin ASN / AS 名命中规则时应打上的 community 列表。
+func matchCommunities(origin uint32, asInfo string) []uint32 {
+	var out []uint32
+	info := strings.ToLower(asInfo)
+	for _, rule := range bgpConfig.Communities {
+		hit := rule.ASNs[origin]
+		if !hit {
+			for _, kw := range rule.Orgs {
+				if kw != "" && strings.Contains(info, strings.ToLower(kw)) {
+					hit = true
+					break
+				}
+			}
+		}
+		if hit {
+			out = append(out, rule.Community...)
+		}
+	}
+	if len(out) == 0 {
+		for _, rule := range bgpConfig.Communities {
+			if rule.Default {
+				out = append(out, rule.Community...)
+			}
+		}
+	}
+	return out
+}
+
+// parseCommunityRule 解析一个 [community "名称"] section。
+func parseCommunityRule(sec *ini.Section) (CommunityRule, bool) {
+	rule := CommunityRule{Name: sec.Name()}
+	for _, s := range strings.Split(sec.Key("ASN").String(), ",") {
+		s = strings.TrimSpace(strings.ToUpper(s))
+		if s == "" {
+			continue
+		}
+		s = strings.TrimPrefix(s, "AS")
+		asn, err := strconv.ParseUint(s, 10, 32)
+		if err != nil {
+			fmt.Printf("skip invalid ASN %q in section %q\n", s, sec.Name())
+			continue
+		}
+		if rule.ASNs == nil {
+			rule.ASNs = map[uint32]bool{}
+		}
+		rule.ASNs[uint32(asn)] = true
+	}
+	for _, kw := range strings.Split(sec.Key("ORG").String(), "|") {
+		kw = strings.TrimSpace(kw)
+		if kw != "" {
+			rule.Orgs = append(rule.Orgs, kw)
+		}
+	}
+	for _, c := range strings.Split(sec.Key("COMMUNITY").String(), ",") {
+		c = strings.TrimSpace(c)
+		if c == "" {
+			continue
+		}
+		v, err := ParseCommunity(c)
+		if err != nil {
+			fmt.Printf("skip %v in section %q\n", err, sec.Name())
+			continue
+		}
+		rule.Community = append(rule.Community, v)
+	}
+	rule.Default = sec.Key("DEFAULT").MustBool(false)
+	if len(rule.Community) == 0 || (len(rule.ASNs) == 0 && len(rule.Orgs) == 0 && !rule.Default) {
+		fmt.Printf("skip incomplete community section %q (need ASN/ORG or DEFAULT, plus COMMUNITY)\n", sec.Name())
+		return rule, false
+	}
+	return rule, true
 }
 
 func loadIni(configPath string) *BGPConfig {
@@ -423,6 +539,19 @@ func loadIni(configPath string) *BGPConfig {
 	}
 	if len(bgpConfig.Peers) == 0 {
 		fmt.Println("warning: no peer configured")
+	}
+
+	// 每个 [community "名称"] section 解析成一条运营商 → community 规则。
+	bgpConfig.Communities = nil
+	for _, sec := range cfg.Sections() {
+		if !isCommunitySection(sec.Name()) {
+			continue
+		}
+		if rule, ok := parseCommunityRule(sec); ok {
+			bgpConfig.Communities = append(bgpConfig.Communities, rule)
+			fmt.Printf("loaded community rule %s: ASN=%d ORG=%v COMMUNITY=%v\n",
+				rule.Name, len(rule.ASNs), rule.Orgs, rule.Community)
+		}
 	}
 
 	return &bgpConfig

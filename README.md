@@ -27,6 +27,26 @@ ASN = 65002
 ```
 
 只配置一个 Peer 时，原来的 `[peer]` 段仍然可用；但不要写多个同名 `[peer]`，ini 库会把同名 section 合并成一个。
+###    按运营商自动打 community
+
+config.ini 里每个 `[community "运营商"]` 段是一条规则：命中 origin ASN 或 AS 名时，给路由的 BGP 属性加上 `COMMUNITY`：
+
+```ini
+[community "中国电信"]
+ASN = 4134, 4809, 4812, 4816
+COMMUNITY = 65000:100
+
+[community "中国联通"]
+ASN = 4837
+ORG = CNCGROUP | China Unicom
+COMMUNITY = 65000:200, 65000:201
+```
+
+- `ASN`：匹配 origin ASN（ASPath 最后一个 ASN），逗号分隔，`9808` 或 `AS9808` 都行
+- `ORG`：不区分大小写的子串，匹配 `map.json.gz` 里 AS 名的前半段（如 `China Unicom`）；多个关键词用 `|` 分隔
+- `COMMUNITY`：`ASN:VALUE` 标准 community，逗号分隔可写多个
+- 同一条路由可以命中多条规则，community 会都加上
+- `DEFAULT = true`：兜底规则，前面的规则都没命中时才用（只写 `DEFAULT` + `COMMUNITY` 即可）
   <br>
 ##### 程序运行需要两个文件 map.json.gz、chinaBGPZip.gob 务必放置于bgp文件同一目录下 
 ##### 刷新这两个数据文件：`cd BGP && go run ./cmd/refreshdata`
