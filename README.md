@@ -52,6 +52,10 @@ COMMUNITY = 65000:200, 65000:201
 ##### 刷新这两个数据文件：`cd BGP && go run ./cmd/refreshdata`
 - 默认从 RIPE RIS 的 rrc21 latest-bview（MRT RIB）重建 `ChinaBGPZip.gob`，从 bgp.potaroo.net 的 autnums.html 重建 `map.json.gz`
 - 可选项：`-rib <url|本地文件>`、`-gob-out`、`-asn-url`、`-asn-out`、`-caida <as-org2info.txt.gz>`（用 CAIDA 组织表生成 map.json.gz，potaroo 兜底）、`-no-rib`、`-no-asn`
+##### 生成合并版运营商 community 配置：`cd BGP && go run ./cmd/gencommunity -policies ./vyos-aspath.txt -caida ./caida-as2org.txt.gz -snapshot ./ChinaBGPZip.gob`
+- 输入：VyOS/FRR 的 `set policy as-path-list ...` 文本（`-policies`，可选）、CAIDA as2org、ChinaBGPZip.gob
+- 输出：`communities-merged.ini`（`-out`）；`-unassigned-out unassigned-orgs.csv` 可导出未归属 ASN
+- 归类：CAIDA org_name/aut_name 关键词优先（cernet/cstnet、unicom、mobile、telecom、catv），再用 as-path-list 补缺，都没命中列入未归属 → 运行时由 `DEFAULT` 规则兜底
 ##### 建议在能科学上网的环境下运行 否则不一定保证能接收到实时路由
 ##### BGP 通信端口为TCP 179 请注意开发防火墙
 ##### *仅用于学习目的*
