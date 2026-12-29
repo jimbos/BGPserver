@@ -1,11 +1,14 @@
 // Command refreshdata 用来刷新 BGPserver 的两份数据文件：
 //
 //   - ChinaBGPZip.gob：从一份 MRT TABLE_DUMP_V2 的 RIB dump 重新生成的前缀快照
-//   - map.json.gz：从 bgp.potaroo.net 的 autnums 表抓取的 ASN → "AS 名, 国家码"
+//   - map.json.gz：ASN → "AS 名, 国家码"。默认从 bgp.potaroo.net 抓；
+//     传 -caida <as-org2info.txt.gz> 时以 CAIDA as2org 为主（值写成 "org | aut_name, 国家"），
+//     potaroo 只补 CAIDA 缺的 ASN
 //
 // 用法（在 BGP 目录下）：
 //
 //	go run ./cmd/refreshdata
+//	go run ./cmd/refreshdata -no-rib -caida ./caida-as2org.txt.gz
 //	go run ./cmd/refreshdata -rib ./latest-bview.gz -no-asn
 //	go run ./cmd/refreshdata -no-rib
 //
@@ -43,6 +46,7 @@ var (
 	gobOut     = flag.String("gob-out", "ChinaBGPZip.gob", "前缀快照输出文件")
 	asnSource  = flag.String("asn-url", defaultASNSource, "autnums.html 来源")
 	asnOut     = flag.String("asn-out", "map.json.gz", "ASN → 国家 映射输出文件")
+	caidaSrc   = flag.String("caida", "", "CAIDA as-org2info.txt.gz 来源（URL/本地文件）；给了就以 CAIDA 为主、potaroo 兜底")
 	skipRIB    = flag.Bool("no-rib", false, "不重建 ChinaBGPZip.gob")
 	skipASNMap = flag.Bool("no-asn", false, "不重建 map.json.gz")
 )
@@ -52,7 +56,7 @@ func main() {
 	start := time.Now()
 
 	if !*skipASNMap {
-		n, err := refreshASNMap(*asnSource, *asnOut)
+		n, err := refreshASNMap(*asnSource, *caidaSrc, *asnOut)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "refresh map.json.gz:", err)
 			os.Exit(1)
@@ -76,10 +80,10 @@ func main() {
 
 var autnumRe = regexp.MustCompile(`as=AS(\d+)&view.+?</a>(.+)$`)
 
-func refreshASNMap(src, out string) (int, error) {
+func loadPotarooMap(src string) (map[uint32]string, error) {
 	body, err := readSource(src)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	defer body.Close()
 
@@ -98,10 +102,110 @@ func refreshASNMap(src, out string) (int, error) {
 		m[uint32(asn)] = sub[2]
 	}
 	if err := sc.Err(); err != nil {
-		return 0, err
+		return nil, err
 	}
 	if len(m) == 0 {
-		return 0, fmt.Errorf("没有解析出任何 ASN 记录（来源格式变了？）")
+		return nil, fmt.Errorf("没有解析出任何 ASN 记录（来源格式变了？）")
+	}
+	return m, nil
+}
+
+// loadCAIDAMap 解析 CAIDA as-org2info.txt(.gz)。
+// 值写成 "org_name | aut_name, 国家码"：一个组织的多个 ASN 归到同一个 org_name，
+// aut_name 保留 RIR 注册的 AS 名（如 CHINANET-BACKBONE）。
+func loadCAIDAMap(src string) (map[uint32]string, error) {
+	body, err := readSource(src)
+	if err != nil {
+		return nil, err
+	}
+	defer body.Close()
+
+	type org struct{ name, country string }
+	orgs := map[string]org{}
+	autName := map[uint32]string{}
+	autOrg := map[uint32]string{}
+
+	section := ""
+	sc := bufio.NewScanner(body)
+	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if strings.HasPrefix(line, "# format:") {
+			switch {
+			case strings.Contains(line, "aut|"):
+				section = "aut"
+			case strings.Contains(line, "org_id|"):
+				section = "org"
+			}
+			continue
+		}
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		p := strings.Split(line, "|")
+		switch {
+		case section == "org" && len(p) >= 4:
+			orgs[p[0]] = org{name: p[2], country: p[3]}
+		case section == "aut" && len(p) >= 4:
+			asn, err := strconv.ParseUint(p[0], 10, 32)
+			if err != nil {
+				continue
+			}
+			autName[uint32(asn)] = p[2]
+			autOrg[uint32(asn)] = p[3]
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return nil, err
+	}
+
+	out := make(map[uint32]string, len(autOrg))
+	for asn, oid := range autOrg {
+		o, ok := orgs[oid]
+		if !ok {
+			continue
+		}
+		name := strings.TrimSpace(o.name)
+		if an := strings.TrimSpace(autName[asn]); an != "" {
+			name += " | " + an
+		}
+		out[asn] = name + ", " + o.country
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("CAIDA 文件里没有解析出 ASN（格式不对？）")
+	}
+	return out, nil
+}
+
+// refreshASNMap 生成 map.json.gz。caidaSrc 非空时以 CAIDA as2org 为主，
+// potaroo autnums 只补 CAIDA 没有的 ASN；为空时退化为只用 potaroo。
+func refreshASNMap(src, caidaSrc, out string) (int, error) {
+	var m map[uint32]string
+	if caidaSrc != "" {
+		cm, err := loadCAIDAMap(caidaSrc)
+		if err != nil {
+			return 0, err
+		}
+		m = cm
+		fmt.Printf("CAIDA as2org: %d 条 ASN\n", len(cm))
+	}
+	pm, err := loadPotarooMap(src)
+	if err != nil {
+		if m == nil {
+			return 0, err
+		}
+		fmt.Printf("warning: potaroo 兜底抓取失败（%v），只用 CAIDA\n", err)
+	} else if m == nil {
+		m = pm
+	} else {
+		added := 0
+		for asn, v := range pm {
+			if _, ok := m[asn]; !ok {
+				m[asn] = v
+				added++
+			}
+		}
+		fmt.Printf("potaroo 兜底补了 %d 条，共 %d 条\n", added, len(m))
 	}
 
 	tmp := out + ".tmp"

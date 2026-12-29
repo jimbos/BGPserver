@@ -51,7 +51,7 @@ COMMUNITY = 65000:200, 65000:201
 ##### 程序运行需要两个文件 map.json.gz、chinaBGPZip.gob 务必放置于bgp文件同一目录下 
 ##### 刷新这两个数据文件：`cd BGP && go run ./cmd/refreshdata`
 - 默认从 RIPE RIS 的 rrc21 latest-bview（MRT RIB）重建 `ChinaBGPZip.gob`，从 bgp.potaroo.net 的 autnums.html 重建 `map.json.gz`
-- 可选项：`-rib <url|本地文件>`、`-gob-out`、`-asn-url`、`-asn-out`、`-no-rib`、`-no-asn`
+- 可选项：`-rib <url|本地文件>`、`-gob-out`、`-asn-url`、`-asn-out`、`-caida <as-org2info.txt.gz>`（用 CAIDA 组织表生成 map.json.gz，potaroo 兜底）、`-no-rib`、`-no-asn`
 ##### 建议在能科学上网的环境下运行 否则不一定保证能接收到实时路由
 ##### BGP 通信端口为TCP 179 请注意开发防火墙
 ##### *仅用于学习目的*

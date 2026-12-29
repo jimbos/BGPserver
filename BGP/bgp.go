@@ -129,8 +129,12 @@ func ChangFormat(data *BGP) (add, del []*updateBGPStruct.Result) {
 		country := ""
 		if ok {
 			splitTmp := strings.Split(ASInfo, ",")
-			detail = splitTmp[0]
 			country = strings.TrimSpace(splitTmp[len(splitTmp)-1])
+			if len(splitTmp) > 1 {
+				detail = strings.TrimSpace(strings.Join(splitTmp[:len(splitTmp)-1], ","))
+			} else {
+				detail = strings.TrimSpace(ASInfo)
+			}
 		}
 
 		for _, prefix := range data.Data.Announcements[0].Prefixes {

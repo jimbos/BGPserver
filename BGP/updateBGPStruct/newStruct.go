@@ -346,8 +346,12 @@ func (this *MainData) ChangFormat(data *ASDetail) *Result {
 	country := ""
 	if ok {
 		splitTmp := strings.Split(ASInfo, ",")
-		detail = splitTmp[0]
 		country = strings.TrimSpace(splitTmp[len(splitTmp)-1])
+		if len(splitTmp) > 1 {
+			detail = strings.TrimSpace(strings.Join(splitTmp[:len(splitTmp)-1], ","))
+		} else {
+			detail = strings.TrimSpace(ASInfo)
+		}
 	}
 	result := data
 	netStr := NetCount.NumToNetStr(result.Net, uint32(result.NetMask))
