@@ -16,6 +16,7 @@ import (
 	apb "google.golang.org/protobuf/types/known/anypb"
 	"gopkg.in/ini.v1"
 	sdlog "log"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -228,7 +229,7 @@ func Add(s *server.BgpServer, result *updateBGPStruct.Result) {
 	// Origin ASN = AS_PATH 最后一个 ASN。
 	if len(result.ASPath) > 0 {
 		origin := result.ASPath[len(result.ASPath)-1]
-		if cs := matchCommunities(origin, result.ASInfo); len(cs) > 0 {
+		if cs := matchCommunities(origin, result.ASInfo, result.NetPrefix, result.NetMask); len(cs) > 0 {
 			if a4, err := apb.New(&api.CommunitiesAttribute{Communities: cs}); err == nil {
 				attrs = append(attrs, a4)
 			}
@@ -393,13 +394,50 @@ type BGPConfig struct {
 }
 
 // CommunityRule 是 config.ini 中一个 [community "名称"] 段的配置：
-// 按 origin ASN 或 AS 名关键词匹配运营商，给命中的路由打上对应 community。
+// 按 origin ASN、AS 名关键词或 prefix 匹配，给命中的路由打上对应 community。
 type CommunityRule struct {
 	Name      string
 	ASNs      map[uint32]bool
 	Orgs      []string // 不区分大小写的子串，匹配 map.json.gz 里 AS 名的前半段
+	Prefixes  []prefixMatcher
 	Community []uint32
 	Default   bool // 兜底规则：其它规则都没命中时使用
+}
+
+// prefixMatcher 是一个 CIDR 前缀，用于按路由前缀匹配规则。
+type prefixMatcher struct {
+	net  uint32
+	bits int
+}
+
+func parsePrefixMatcher(s string) (prefixMatcher, error) {
+	_, ipnet, err := net.ParseCIDR(strings.TrimSpace(s))
+	if err != nil {
+		return prefixMatcher{}, err
+	}
+	ip4 := ipnet.IP.To4()
+	if ip4 == nil {
+		return prefixMatcher{}, fmt.Errorf("only IPv4 supported: %q", s)
+	}
+	ones, _ := ipnet.Mask.Size()
+	v := uint32(ip4[0])<<24 | uint32(ip4[1])<<16 | uint32(ip4[2])<<8 | uint32(ip4[3])
+	return prefixMatcher{net: v, bits: ones}, nil
+}
+
+// contains 判断一个路由前缀（netPrefix/mask）是否落在本 CIDR 内。
+func (p prefixMatcher) contains(netPrefix string, mask uint32) bool {
+	if int(mask) < p.bits {
+		return false
+	}
+	ip := net.ParseIP(strings.TrimSpace(netPrefix)).To4()
+	if ip == nil {
+		return false
+	}
+	v := uint32(ip[0])<<24 | uint32(ip[1])<<16 | uint32(ip[2])<<8 | uint32(ip[3])
+	if p.bits == 0 {
+		return true
+	}
+	return v&(uint32(0xffffffff)<<(32-p.bits)) == p.net
 }
 
 var bgpConfig BGPConfig
@@ -415,8 +453,22 @@ func isCommunitySection(name string) bool {
 	return name == "community" || strings.HasPrefix(name, `community "`)
 }
 
-// ParseCommunity 把 "ASN:VALUE" 形式的标准 community 转成 uint32。
+// wellKnownCommunities 支持在配置里直接写名字（大小写、- 或 _ 都行）。
+var wellKnownCommunities = map[string]uint32{
+	"NO_EXPORT":              0xffffff01,
+	"NO_ADVERTISE":           0xffffff02,
+	"NO_EXPORT_SUBCONFED":    0xffffff03,
+	"NO_ADVERTISE_SUBCONFED": 0xffffff03,
+	"NO_PEER":                0xffffff04,
+	"INTERNET":               0x00000000,
+	"BLACKHOLE":              0xffff029a,
+}
+
+// ParseCommunity 把 "ASN:VALUE" 形式或 well-known 名字转成 uint32。
 func ParseCommunity(s string) (uint32, error) {
+	if v, ok := wellKnownCommunities[strings.ToUpper(strings.NewReplacer("-", "_", " ", "_").Replace(strings.TrimSpace(s)))]; ok {
+		return v, nil
+	}
 	parts := strings.SplitN(strings.TrimSpace(s), ":", 2)
 	if len(parts) != 2 {
 		return 0, fmt.Errorf("invalid community %q (want ASN:VALUE)", s)
@@ -432,8 +484,8 @@ func ParseCommunity(s string) (uint32, error) {
 	return uint32(hi)<<16 | uint32(lo), nil
 }
 
-// matchCommunities 返回 origin ASN / AS 名命中规则时应打上的 community 列表。
-func matchCommunities(origin uint32, asInfo string) []uint32 {
+// matchCommunities 返回 origin ASN / AS 名 / prefix 命中规则时应打上的 community 列表。
+func matchCommunities(origin uint32, asInfo, prefix string, mask uint32) []uint32 {
 	var out []uint32
 	info := strings.ToLower(asInfo)
 	for _, rule := range bgpConfig.Communities {
@@ -441,6 +493,14 @@ func matchCommunities(origin uint32, asInfo string) []uint32 {
 		if !hit {
 			for _, kw := range rule.Orgs {
 				if kw != "" && strings.Contains(info, strings.ToLower(kw)) {
+					hit = true
+					break
+				}
+			}
+		}
+		if !hit {
+			for _, pm := range rule.Prefixes {
+				if pm.contains(prefix, mask) {
 					hit = true
 					break
 				}
@@ -497,9 +557,36 @@ func parseCommunityRule(sec *ini.Section) (CommunityRule, bool) {
 		}
 		rule.Community = append(rule.Community, v)
 	}
+	prefixStrs := strings.Split(sec.Key("PREFIX").String(), ",")
+	if pf := strings.TrimSpace(sec.Key("PREFIX_FILE").String()); pf != "" {
+		if raw, err := os.ReadFile(pf); err != nil {
+			fmt.Printf("skip PREFIX_FILE %q in section %q: %v\n", pf, sec.Name(), err)
+		} else {
+			for _, line := range strings.Split(string(raw), "\n") {
+				line = strings.TrimSpace(line)
+				if line == "" || strings.HasPrefix(line, "#") {
+					continue
+				}
+				prefixStrs = append(prefixStrs, line)
+			}
+		}
+	}
+	for _, ps := range prefixStrs {
+		ps = strings.TrimSpace(ps)
+		if ps == "" {
+			continue
+		}
+		pm, err := parsePrefixMatcher(ps)
+		if err != nil {
+			fmt.Printf("skip invalid PREFIX %q in section %q: %v\n", ps, sec.Name(), err)
+			continue
+		}
+		rule.Prefixes = append(rule.Prefixes, pm)
+	}
+
 	rule.Default = sec.Key("DEFAULT").MustBool(false)
-	if len(rule.Community) == 0 || (len(rule.ASNs) == 0 && len(rule.Orgs) == 0 && !rule.Default) {
-		fmt.Printf("skip incomplete community section %q (need ASN/ORG or DEFAULT, plus COMMUNITY)\n", sec.Name())
+	if len(rule.Community) == 0 || (len(rule.ASNs) == 0 && len(rule.Orgs) == 0 && len(rule.Prefixes) == 0 && !rule.Default) {
+		fmt.Printf("skip incomplete community section %q (need ASN/ORG/PREFIX or DEFAULT, plus COMMUNITY)\n", sec.Name())
 		return rule, false
 	}
 	return rule, true

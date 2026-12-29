@@ -44,7 +44,9 @@ COMMUNITY = 65000:200, 65000:201
 
 - `ASN`：匹配 origin ASN（ASPath 最后一个 ASN），逗号分隔，`9808` 或 `AS9808` 都行
 - `ORG`：不区分大小写的子串，匹配 `map.json.gz` 里 AS 名的前半段（如 `China Unicom`）；多个关键词用 `|` 分隔
-- `COMMUNITY`：`ASN:VALUE` 标准 community，逗号分隔可写多个
+- `PREFIX`：按路由前缀匹配（CIDR，逗号分隔，如 `203.0.113.0/24, 198.51.100.0/24`），落在其中的前缀生效
+- `PREFIX_FILE`：每行一个 CIDR 的文件路径（`#` 开头为注释）
+- `COMMUNITY`：`ASN:VALUE` 标准 community，逗号分隔可写多个；也可写 well-known 名字 `NO_EXPORT` / `NO_ADVERTISE` / `NO_EXPORT_SUBCONFED` / `NO_PEER` / `BLACKHOLE`
 - 同一条路由可以命中多条规则，community 会都加上
 - `DEFAULT = true`：兜底规则，前面的规则都没命中时才用（只写 `DEFAULT` + `COMMUNITY` 即可）
   <br>

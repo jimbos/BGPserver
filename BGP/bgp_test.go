@@ -100,6 +100,38 @@ func TestParseCommunity(t *testing.T) {
 	if _, err := ParseCommunity("70000:1"); err == nil {
 		t.Fatal("want error for ASN > 65535")
 	}
+	if v, err := ParseCommunity("NO_ADVERTISE"); err != nil || v != 0xffffff02 {
+		t.Fatalf("NO_ADVERTISE = %v, %v", v, err)
+	}
+	if v, err := ParseCommunity("no-export"); err != nil || v != 0xffffff01 {
+		t.Fatalf("no-export = %v, %v", v, err)
+	}
+}
+
+func TestCommunityPrefixAndNamed(t *testing.T) {
+	loadIni(writeTempConfig(t, `
+[server]
+RouterId = 192.0.2.1
+ASN = 64512
+NextHop = 192.0.2.1
+UpdateSource = 192.0.2.1
+
+[community "我们的IP段"]
+PREFIX = 203.0.113.0/24, 198.51.100.0/24
+COMMUNITY = NO_ADVERTISE
+`))
+	if n := len(bgpConfig.Communities); n != 1 {
+		t.Fatalf("want 1 rule, got %d", n)
+	}
+	if got := matchCommunities(999, "whatever", "203.0.113.0", 24); len(got) != 1 || got[0] != 0xffffff02 {
+		t.Errorf("prefix hit = %v", got)
+	}
+	if got := matchCommunities(999, "whatever", "203.0.113.128", 25); len(got) != 1 || got[0] != 0xffffff02 {
+		t.Errorf("more specific hit = %v", got)
+	}
+	if got := matchCommunities(999, "whatever", "203.0.114.0", 24); len(got) != 0 {
+		t.Errorf("prefix miss = %v", got)
+	}
 }
 
 func TestCommunityRules(t *testing.T) {
@@ -144,13 +176,13 @@ ASN = 1234
 		{15169, "Google LLC", 0},
 	}
 	for _, c := range cases {
-		if got := matchCommunities(c.origin, c.info); len(got) != c.want {
+		if got := matchCommunities(c.origin, c.info, "", 0); len(got) != c.want {
 			t.Errorf("matchCommunities(%d, %q) = %v, want %d entries", c.origin, c.info, got, c.want)
 		}
 	}
 
 	// 具体值
-	if got := matchCommunities(9808, ""); len(got) != 1 || got[0] != uint32(65000)<<16|100 {
+	if got := matchCommunities(9808, "", "", 0); len(got) != 1 || got[0] != uint32(65000)<<16|100 {
 		t.Errorf("9808 community = %v", got)
 	}
 }
@@ -175,10 +207,10 @@ COMMUNITY = 65000:199
 	if n := len(bgpConfig.Communities); n != 2 {
 		t.Fatalf("want 2 rules (incl default), got %d", n)
 	}
-	if got := matchCommunities(9808, ""); len(got) != 1 || got[0] != uint32(65000)<<16|100 {
+	if got := matchCommunities(9808, "", "", 0); len(got) != 1 || got[0] != uint32(65000)<<16|100 {
 		t.Errorf("matched origin should not get default: %v", got)
 	}
-	if got := matchCommunities(12345, "Whatever"); len(got) != 1 || got[0] != uint32(65000)<<16|199 {
+	if got := matchCommunities(12345, "Whatever", "", 0); len(got) != 1 || got[0] != uint32(65000)<<16|199 {
 		t.Errorf("unmatched origin should get default: %v", got)
 	}
 }

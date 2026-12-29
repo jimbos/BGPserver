@@ -1,0 +1,6 @@
+# Local-only files — do NOT publish (our IP blocks / local operator policy)
+our-prefixes.txt
+vyos-no-advertise.conf
+vyos-aspath.txt
+communities-merged.ini
+unassigned-orgs.csv
