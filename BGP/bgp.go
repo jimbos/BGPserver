@@ -362,33 +362,70 @@ func findInCN(IP string) bool {
 	return false
 }
 
+// PeerConfig 是 config.ini 中一个 [peer ...] 段的配置
+type PeerConfig struct {
+	Name string // section 名，如：peer "peer1"
+	IP   string
+	ASN  int
+}
+
 type BGPConfig struct {
 	ID           string
 	ServerASN    int
 	NextHop      string
-	ClientIP     string
-	ClientASN    int
 	UpdateSource string
+	Peers        []PeerConfig
 }
 
 var bgpConfig BGPConfig
 
-func loadIni(configPath string) *BGPConfig {
-	cfg, _ := ini.Load(configPath)
-	fmt.Println("start load")
+// isPeerSection 判断 section 是否表示一个配置的 peer。
+// 支持 [peer] 以及 [peer "peer1"]、[peer "peer2"] 这种带名字的写法。
+func isPeerSection(name string) bool {
+	return name == "peer" || strings.HasPrefix(name, `peer "`)
+}
 
-	bgpConfig.ID = cfg.Section("server").Key("RouterId").String()
-	//
-	sAsn, _ := strconv.Atoi(cfg.Section("server").Key("ASN").String())
+func loadIni(configPath string) *BGPConfig {
+	cfg, err := ini.Load(configPath)
+	if err != nil {
+		fmt.Printf("Failed to load config: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Println("start load config")
+
+	server := cfg.Section("server")
+	bgpConfig.ID = server.Key("RouterId").String()
+	sAsn, _ := strconv.Atoi(server.Key("ASN").String())
 	bgpConfig.ServerASN = sAsn
-	bgpConfig.NextHop = cfg.Section("server").Key("NextHop").String()
-	bgpConfig.ClientIP = cfg.Section("peer").Key("IP").String()
-	bgpConfig.UpdateSource = cfg.Section("server").Key("UpdateSource").String()
-	cAsn, _ := strconv.Atoi(cfg.Section("peer").Key("ASN").String())
-	bgpConfig.ClientASN = cAsn
+	bgpConfig.NextHop = server.Key("NextHop").String()
+	bgpConfig.UpdateSource = server.Key("UpdateSource").String()
+
+	// 每个 [peer ...] section 解析成一个 peer。
+	// 注意 ini 库会把同名的重复 section 合并，所以多个 peer 要用不同的 section 名，
+	// 例如 [peer "peer1"]、[peer "peer2"]。
+	bgpConfig.Peers = nil
+	for _, sec := range cfg.Sections() {
+		if !isPeerSection(sec.Name()) {
+			continue
+		}
+		ip := strings.TrimSpace(sec.Key("IP").String())
+		asn, err := strconv.Atoi(strings.TrimSpace(sec.Key("ASN").String()))
+		if ip == "" || err != nil || asn <= 0 {
+			fmt.Printf("skip invalid peer section %q: IP=%q ASN=%q\n", sec.Name(), ip, sec.Key("ASN").String())
+			continue
+		}
+		bgpConfig.Peers = append(bgpConfig.Peers, PeerConfig{
+			Name: sec.Name(),
+			IP:   ip,
+			ASN:  asn,
+		})
+		fmt.Printf("loaded peer %s: IP=%s ASN=%d\n", sec.Name(), ip, asn)
+	}
+	if len(bgpConfig.Peers) == 0 {
+		fmt.Println("warning: no peer configured")
+	}
 
 	return &bgpConfig
-
 }
 
 func main() {
@@ -432,25 +469,26 @@ func main() {
 	}); err != nil {
 		log.Fatal(err)
 	}
-	// neighbor configuration
-	n := &api.Peer{
-		Conf: &api.PeerConf{
-			NeighborAddress: bgpConfig.ClientIP,
-			PeerAsn:         uint32(bgpConfig.ClientASN),
-		},
-		Transport: &api.Transport{
-			LocalAddress: bgpConfig.UpdateSource,
-		},
-		EbgpMultihop: &api.EbgpMultihop{
-			Enabled:     true,
-			MultihopTtl: 32, // 设置跳数
-		},
-	}
-	if err := s.AddPeer(context.Background(), &api.AddPeerRequest{
-
-		Peer: n,
-	}); err != nil {
-		log.Fatal(err)
+	// 循环添加 INI 配置文件中的每一个 Peer 邻居
+	for _, peer := range bgpConfig.Peers {
+		n := &api.Peer{
+			Conf: &api.PeerConf{
+				NeighborAddress: peer.IP,
+				PeerAsn:         uint32(peer.ASN),
+			},
+			Transport: &api.Transport{
+				LocalAddress: bgpConfig.UpdateSource,
+			},
+			EbgpMultihop: &api.EbgpMultihop{
+				Enabled:     true,
+				MultihopTtl: 32, // 设置跳数
+			},
+		}
+		if err := s.AddPeer(context.Background(), &api.AddPeerRequest{Peer: n}); err != nil {
+			log.Errorf("Failed to add peer %s (%s): %v", peer.IP, peer.Name, err)
+		} else {
+			log.Infof("Successfully added BGP peer: %s AS%d (%s)", peer.IP, peer.ASN, peer.Name)
+		}
 	}
 	// add routes
 	// do something useful here instead of exiting

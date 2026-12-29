@@ -81,27 +81,34 @@ var m map[uint32]string
 func AsLoadFile() map[uint32]string {
 	if len(m) > 0 {
 		return m
-	} else {
-		fmt.Println("load asName ----------------------------------------------")
-		executable, _ := os.Executable()
-		dir := filepath.Dir(executable)
-		join := filepath.Join(dir, "map.json.gz")
-		file1, _ := os.Open(join)
-		file, _ := gzip.NewReader(file1)
-		jsonData, err := io.ReadAll(file)
-		if err != nil {
-
-			return nil
-		}
-
-		err = json.Unmarshal(jsonData, &m)
-		if err != nil {
-			fmt.Println("errrrrrr", err.Error())
-			return nil
-		}
-		return m
+	}
+	fmt.Println("load asName ----------------------------------------------")
+	executable, _ := os.Executable()
+	dir := filepath.Dir(executable)
+	join := filepath.Join(dir, "map.json.gz")
+	file1, err := os.Open(join)
+	if err != nil {
+		fmt.Println("open map.json.gz failed:", err)
+		return nil
+	}
+	defer file1.Close()
+	file, err := gzip.NewReader(file1)
+	if err != nil {
+		fmt.Println("read map.json.gz failed:", err)
+		return nil
+	}
+	defer file.Close()
+	jsonData, err := io.ReadAll(file)
+	if err != nil {
+		return nil
 	}
 
+	err = json.Unmarshal(jsonData, &m)
+	if err != nil {
+		fmt.Println("errrrrrr", err.Error())
+		return nil
+	}
+	return m
 }
 
 func AsPathtoIntList(data []string) []uint32 {
