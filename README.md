@@ -44,11 +44,28 @@ COMMUNITY = 65000:200, 65000:201
 
 - `ASN`：匹配 origin ASN（ASPath 最后一个 ASN），逗号分隔，`9808` 或 `AS9808` 都行
 - `ORG`：不区分大小写的子串，匹配 `map.json.gz` 里 AS 名的前半段（如 `China Unicom`）；多个关键词用 `|` 分隔
+- `COUNTRY`：按 origin AS 的注册国家匹配，ISO 3166-1 alpha-2 国家码，逗号分隔（如 `JP, KR, SG`）；取 `map.json.gz` 里 AS 名末尾的国家字段，适合按地区打标（注册国不等于用户实际位置，CDN/云厂商常落在大厂注册地）
 - `PREFIX`：按路由前缀匹配（CIDR，逗号分隔，如 `203.0.113.0/24, 198.51.100.0/24`），落在其中的前缀生效
 - `PREFIX_FILE`：每行一个 CIDR 的文件路径（`#` 开头为注释）
 - `COMMUNITY`：`ASN:VALUE` 标准 community，逗号分隔可写多个；也可写 well-known 名字 `NO_EXPORT` / `NO_ADVERTISE` / `NO_EXPORT_SUBCONFED` / `NO_PEER` / `BLACKHOLE`
-- 同一条路由可以命中多条规则，community 会都加上
+- 同一条路由可以命中多条规则，community 会都加上（重复的自动去重）
 - `DEFAULT = true`：兜底规则，前面的规则都没命中时才用（只写 `DEFAULT` + `COMMUNITY` 即可）
+- `EXCLUSIVE = true`：独占规则，命中后忽略其它非独占规则的命中，用于 CDN 这类独立分类（避免再被国家/地区规则打标）
+
+按地区 / CDN 的写法示例：
+
+```ini
+[community "亚太"]
+COUNTRY = JP, KR, SG
+COMMUNITY = 65000:200, 65000:201
+
+[community "CDN"]
+ASN = 13335
+EXCLUSIVE = true
+COMMUNITY = 65000:300
+```
+
+> 国家/地区与国家码的对应清单、CDN ASN 清单按需自行维护，不随仓库提供。
   <br>
 ##### 程序运行需要两个文件 map.json.gz、chinaBGPZip.gob 务必放置于bgp文件同一目录下 
 ##### 刷新这两个数据文件：`cd BGP && go run ./cmd/refreshdata`

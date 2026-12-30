@@ -229,7 +229,7 @@ func Add(s *server.BgpServer, result *updateBGPStruct.Result) {
 	// Origin ASN = AS_PATH 最后一个 ASN。
 	if len(result.ASPath) > 0 {
 		origin := result.ASPath[len(result.ASPath)-1]
-		if cs := matchCommunities(origin, result.ASInfo, result.NetPrefix, result.NetMask); len(cs) > 0 {
+		if cs := matchCommunities(origin, result.ASInfo, result.Country, result.NetPrefix, result.NetMask); len(cs) > 0 {
 			if a4, err := apb.New(&api.CommunitiesAttribute{Communities: cs}); err == nil {
 				attrs = append(attrs, a4)
 			}
@@ -398,10 +398,12 @@ type BGPConfig struct {
 type CommunityRule struct {
 	Name      string
 	ASNs      map[uint32]bool
-	Orgs      []string // 不区分大小写的子串，匹配 map.json.gz 里 AS 名的前半段
+	Orgs      []string        // 不区分大小写的子串，匹配 map.json.gz 里 AS 名的前半段
+	Countries map[string]bool // ISO 3166-1 alpha-2 国家码（大写），匹配 origin AS 的注册国家
 	Prefixes  []prefixMatcher
 	Community []uint32
 	Default   bool // 兜底规则：其它规则都没命中时使用
+	Exclusive bool // 独占规则：命中后忽略其它非独占规则的命中（用于 CDN 等独立维度）
 }
 
 // prefixMatcher 是一个 CIDR 前缀，用于按路由前缀匹配规则。
@@ -484,10 +486,12 @@ func ParseCommunity(s string) (uint32, error) {
 	return uint32(hi)<<16 | uint32(lo), nil
 }
 
-// matchCommunities 返回 origin ASN / AS 名 / prefix 命中规则时应打上的 community 列表。
-func matchCommunities(origin uint32, asInfo, prefix string, mask uint32) []uint32 {
-	var out []uint32
+// matchCommunities 返回 origin ASN / AS 名 / 国家 / prefix 命中规则时应打上的 community 列表。
+// 命中独占（EXCLUSIVE）规则时只保留独占规则的 community，其它规则的命中被忽略。
+func matchCommunities(origin uint32, asInfo, country, prefix string, mask uint32) []uint32 {
+	var hits []CommunityRule
 	info := strings.ToLower(asInfo)
+	cc := strings.ToUpper(strings.TrimSpace(country))
 	for _, rule := range bgpConfig.Communities {
 		hit := rule.ASNs[origin]
 		if !hit {
@@ -498,6 +502,9 @@ func matchCommunities(origin uint32, asInfo, prefix string, mask uint32) []uint3
 				}
 			}
 		}
+		if !hit && cc != "" && rule.Countries[cc] {
+			hit = true
+		}
 		if !hit {
 			for _, pm := range rule.Prefixes {
 				if pm.contains(prefix, mask) {
@@ -507,13 +514,36 @@ func matchCommunities(origin uint32, asInfo, prefix string, mask uint32) []uint3
 			}
 		}
 		if hit {
-			out = append(out, rule.Community...)
+			hits = append(hits, rule)
 		}
+	}
+	exclusive := false
+	for _, rule := range hits {
+		if rule.Exclusive {
+			exclusive = true
+			break
+		}
+	}
+	var out []uint32
+	seen := map[uint32]bool{}
+	add := func(cs []uint32) {
+		for _, c := range cs {
+			if !seen[c] {
+				seen[c] = true
+				out = append(out, c)
+			}
+		}
+	}
+	for _, rule := range hits {
+		if exclusive && !rule.Exclusive {
+			continue
+		}
+		add(rule.Community)
 	}
 	if len(out) == 0 {
 		for _, rule := range bgpConfig.Communities {
 			if rule.Default {
-				out = append(out, rule.Community...)
+				add(rule.Community)
 			}
 		}
 	}
@@ -544,6 +574,20 @@ func parseCommunityRule(sec *ini.Section) (CommunityRule, bool) {
 		if kw != "" {
 			rule.Orgs = append(rule.Orgs, kw)
 		}
+	}
+	for _, cc := range strings.Split(sec.Key("COUNTRY").String(), ",") {
+		cc = strings.ToUpper(strings.TrimSpace(cc))
+		if cc == "" {
+			continue
+		}
+		if len(cc) != 2 || !((cc[0] >= 'A' && cc[0] <= 'Z') && (cc[1] >= 'A' && cc[1] <= 'Z')) {
+			fmt.Printf("skip invalid COUNTRY %q in section %q\n", cc, sec.Name())
+			continue
+		}
+		if rule.Countries == nil {
+			rule.Countries = map[string]bool{}
+		}
+		rule.Countries[cc] = true
 	}
 	for _, c := range strings.Split(sec.Key("COMMUNITY").String(), ",") {
 		c = strings.TrimSpace(c)
@@ -585,8 +629,9 @@ func parseCommunityRule(sec *ini.Section) (CommunityRule, bool) {
 	}
 
 	rule.Default = sec.Key("DEFAULT").MustBool(false)
-	if len(rule.Community) == 0 || (len(rule.ASNs) == 0 && len(rule.Orgs) == 0 && len(rule.Prefixes) == 0 && !rule.Default) {
-		fmt.Printf("skip incomplete community section %q (need ASN/ORG/PREFIX or DEFAULT, plus COMMUNITY)\n", sec.Name())
+	rule.Exclusive = sec.Key("EXCLUSIVE").MustBool(false)
+	if len(rule.Community) == 0 || (len(rule.ASNs) == 0 && len(rule.Orgs) == 0 && len(rule.Countries) == 0 && len(rule.Prefixes) == 0 && !rule.Default) {
+		fmt.Printf("skip incomplete community section %q (need ASN/ORG/COUNTRY/PREFIX or DEFAULT, plus COMMUNITY)\n", sec.Name())
 		return rule, false
 	}
 	return rule, true
